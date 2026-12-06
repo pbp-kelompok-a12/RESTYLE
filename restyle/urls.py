@@ -29,6 +29,7 @@ urlpatterns = [
     path("closet/", include("closet.urls")),
     path("mixmatch/", include("mixmatch.urls")),
     path("api/auth/", include("main.api_urls")),
+    path("api/wishlist/", include("main.wishlist_api_urls")),
     path("api/closet/", include("closet.api_urls")),
     path("api/mixmatch/", include("mixmatch.api_urls")),
     path("api/planner/", include("planner.api_urls")),
