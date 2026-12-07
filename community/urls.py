@@ -70,12 +70,6 @@ urlpatterns = [
         name="mobile_comment_detail",
     ),
     path(
-        "api/mobile/v1/users/<str:username>/followers/",
-        mobile_api.mobile_user_follow_list,
-        {"list_type": "followers"},
-        name="mobile_user_followers",
-    ),
-    path(
         "api/mobile/v1/users/<str:username>/following/",
         mobile_api.mobile_user_follow_list,
         {"list_type": "following"},
@@ -96,11 +90,5 @@ urlpatterns = [
     mobile_api.mobile_user_follow_list,
     {"list_type": "followers"},
     name="mobile_user_followers",
-),
-    path(
-        "api/mobile/v1/users/<str:username>/following/",
-        mobile_api.mobile_user_follow_list,
-        {"list_type": "following"},
-        name="mobile_user_following",
     ),
 ]
