@@ -64,6 +64,17 @@ urlpatterns = [
     path("api/posts/", get_post_json, name="get_post_json"),
     path("api/v1/posts/", post_list_api, name="post_list_api"),
     # Token-authenticated REST endpoints for the Flutter Community module.
+    path(
+        "api/mobile/v1/comments/<int:comment_id>/",
+        mobile_api.mobile_comment_detail,
+        name="mobile_comment_detail",
+    ),
+    path(
+        "api/mobile/v1/users/<str:username>/following/",
+        mobile_api.mobile_user_follow_list,
+        {"list_type": "following"},
+        name="mobile_user_following",
+    ),
     path("api/mobile/v1/posts/", mobile_api.mobile_post_list, name="mobile_post_list"),
     path("api/mobile/v1/posts/<int:post_id>/", mobile_api.mobile_post_detail, name="mobile_post_detail"),
     path("api/mobile/v1/posts/<int:post_id>/like/", mobile_api.mobile_post_like, name="mobile_post_like"),
@@ -74,4 +85,10 @@ urlpatterns = [
     path("api/mobile/v1/stats/", mobile_api.mobile_stats, name="mobile_stats"),
     path("api/mobile/v1/users/<str:username>/follow/", mobile_api.mobile_follow_toggle, name="mobile_follow_toggle"),
     path("api/mobile/v1/users/<str:username>/", mobile_api.mobile_user_profile, name="mobile_user_profile"),
+    path(
+    "api/mobile/v1/users/<str:username>/followers/",
+    mobile_api.mobile_user_follow_list,
+    {"list_type": "followers"},
+    name="mobile_user_followers",
+    ),
 ]

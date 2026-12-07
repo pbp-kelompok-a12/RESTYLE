@@ -1,3 +1,4 @@
+from django.db import transaction
 from datetime import timedelta
 import json
 
@@ -20,7 +21,7 @@ from rest_framework.response import Response
 from closet.models import Item
 from community.models import Comment, CommunityProfile, Follow, Post, PostImage
 from community.notifications import notify_follow, notify_like, notify_mentions, notify_reply, undo_follow, undo_like
-from community.views import MAX_TAGS, check_photos, toggle_user
+from community.views import MAX_PHOTOS, MAX_TAGS, check_photos, toggle_user
 from restyle.image_processing import optimize_image_upload
 
 
@@ -38,6 +39,7 @@ def _profile_photo(request, user):
     return _absolute_file(request, profile.photo) if profile else None
 
 
+
 def _item_data(request, item):
     return {
         "id": item.id,
@@ -47,7 +49,10 @@ def _item_data(request, item):
         "color": item.get_color_display(),
         "color_key": item.color,
         "color_hex": item.color_hex,
-        "material": item.get_material_display(),
+        "material": item.get_material_display() if item.material else "",
+        "styles": item.styles or [],
+        "store": item.store or "",
+        "purchase_link": item.purchase_link or "",
         "photo_url": _absolute_file(request, item.photo),
         "owner_username": item.user.username,
     }
@@ -186,30 +191,187 @@ def mobile_post_list(request):
     return Response({"posts": [_post_data(request, post) for post in posts[:50]]})
 
 
-@api_view(["GET", "DELETE"])
+@api_view(["GET", "PATCH", "DELETE"])
 @authentication_classes([TokenAuthentication])
 @permission_classes([AllowAny])
+@parser_classes([JSONParser, MultiPartParser, FormParser])
 def mobile_post_detail(request, post_id):
     post = get_object_or_404(
         Post.objects.select_related("author").prefetch_related(
-            "images", "tagged_items", "likes", "saved_by", "comments__author", "comments__replies__author"
+            "images",
+            "tagged_items",
+            "likes",
+            "saved_by",
+            "comments__author",
+            "comments__replies__author",
         ),
         id=post_id,
     )
-    if request.method == "DELETE":
+
+    # Authentication for update and delete.
+    if request.method in ("PATCH", "DELETE"):
         if not request.user.is_authenticated:
-            return Response({"detail": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
-        if post.author_id != request.user.id and not request.user.is_staff:
-            return Response({"detail": "You can only delete your own posts."}, status=status.HTTP_403_FORBIDDEN)
+            return Response(
+                {"detail": "Authentication required."},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
+    # UPDATE POST
+    if request.method == "PATCH":
+
+        # Only the author can edit the post.
+        if post.author_id != request.user.id:
+            return Response(
+                {"detail": "You can only edit your own posts."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        old_content = post.content
+
+        content = request.data.get("content", post.content)
+
+        if not isinstance(content, str):
+            return Response(
+                {"content": "Content must be text."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        content = content.strip()
+
+        if not content or len(content) > 1000:
+            return Response(
+                {"content": "Write something (up to 1000 characters)."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Only update tags when explicitly provided.
+        tagged_items = None
+
+        if "tagged_items" in request.data:
+            tagged_items, error = _owned_tags(
+                request,
+                request.data,
+            )
+
+            if error:
+                return Response(
+                    {"tagged_items": error},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        # Existing photos selected for removal.
+        remove_values = _list_values(
+            request.data,
+            "remove_photos",
+        )
+
+        if any(not str(value).isdigit() for value in remove_values):
+            return Response(
+                {"remove_photos": "Invalid photo ID."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        remove_ids = {int(value) for value in remove_values}
+
+        photos_to_remove = post.images.filter(
+            id__in=remove_ids,
+        )
+
+        if photos_to_remove.count() != len(remove_ids):
+            return Response(
+                {"remove_photos": "Invalid photo selection."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Newly uploaded photos.
+        new_photos = request.FILES.getlist("photos")
+
+        photo_total = (
+            post.images.count()
+            - photos_to_remove.count()
+            + len(new_photos)
+        )
+
+        if photo_total > MAX_PHOTOS:
+            return Response(
+                {
+                    "photos":
+                    f"You can add up to {MAX_PHOTOS} photos per post."
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        photo_error = check_photos(new_photos)
+
+        if photo_error:
+            return Response(
+                {"photos": photo_error},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Save validated changes together.
+        with transaction.atomic():
+            post.content = content
+            post.save(update_fields=["content", "updated_at"])
+
+            if tagged_items is not None:
+                post.tagged_items.set(tagged_items)
+
+            photos_to_remove.delete()
+
+            for photo in new_photos:
+                PostImage.objects.create(
+                    post=post,
+                    image=optimize_image_upload(photo),
+                )
+
+            notify_mentions(
+                request.user,
+                post,
+                old_text=old_content,
+            )
+
+        # Reload to avoid returning stale prefetched data.
+        post.refresh_from_db()
+
+        return Response(
+            _post_data(request, post),
+            status=status.HTTP_200_OK,
+        )
+
+    # DELETE POST
+    if request.method == "DELETE":
+        if (
+            post.author_id != request.user.id
+            and not request.user.is_staff
+        ):
+            return Response(
+                {"detail": "You can only delete your own posts."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         post.delete()
-        return Response(status=status.HTTP_204_NO_CONTENT)
+
+        return Response(
+            status=status.HTTP_204_NO_CONTENT,
+        )
+
+    # READ POST AND COMMENTS
     result = _post_data(request, post)
+
     result["comments"] = [
         _comment_data(request, comment, request.user)
-        for comment in post.comments.filter(parent__isnull=True).select_related("author").prefetch_related(
-            "likes", "tagged_items", "replies__author", "replies__likes", "replies__tagged_items"
+        for comment in post.comments.filter(
+            parent__isnull=True
+        ).select_related("author").prefetch_related(
+            "likes",
+            "tagged_items",
+            "replies__author",
+            "replies__likes",
+            "replies__tagged_items",
         )
     ]
+
     return Response(result)
 
 
@@ -271,6 +433,133 @@ def mobile_post_comments(request, post_id):
     replied = notify_reply(comment)
     notify_mentions(request.user, post, comment=comment, skip=replied)
     return Response(_comment_data(request, comment, request.user), status=status.HTTP_201_CREATED)
+
+
+@api_view(["PATCH", "DELETE"])
+@authentication_classes([TokenAuthentication])
+@permission_classes([AllowAny])
+@parser_classes([JSONParser, MultiPartParser, FormParser])
+def mobile_comment_detail(request, comment_id):
+
+    if not request.user.is_authenticated:
+        return Response(
+            {"detail": "Authentication required."},
+            status=status.HTTP_401_UNAUTHORIZED,
+        )
+
+    comment = get_object_or_404(
+        Comment.objects.select_related(
+            "author", "post"
+        ),
+        id=comment_id,
+    )
+
+    # UPDATE COMMENT OR REPLY
+    if request.method == "PATCH":
+
+        if comment.author_id != request.user.id:
+            return Response(
+                {"detail": "You can only edit your own replies."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        old_content = comment.content
+        content = request.data.get(
+            "content",
+            comment.content,
+        )
+
+        if not isinstance(content, str):
+            return Response(
+                {"content": "Content must be text."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        content = content.strip()
+
+        if not content or len(content) > 500:
+            return Response(
+                {"content": "Write a reply (up to 500 characters)."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        tagged_items = None
+
+        if "tagged_items" in request.data:
+            tagged_items, error = _owned_tags(
+                request,
+                request.data,
+            )
+
+            if error:
+                return Response(
+                    {"tagged_items": error},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        # Optional new photo.
+        photo = request.FILES.get("photo")
+
+        photo_error = check_photos([photo]) if photo else None
+
+        if photo_error:
+            return Response(
+                {"photo": photo_error},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Optional removal of existing photo.
+        remove_photo = str(
+            request.data.get("remove_photo", False)
+        ).lower() in ("true", "1")
+
+        with transaction.atomic():
+
+            comment.content = content
+
+            if photo:
+                comment.photo = optimize_image_upload(photo)
+            elif remove_photo:
+                comment.photo = ""
+
+            comment.save()
+
+            if tagged_items is not None:
+                comment.tagged_items.set(tagged_items)
+
+            notify_mentions(
+                request.user,
+                comment.post,
+                comment=comment,
+                old_text=old_content,
+            )
+
+        comment.refresh_from_db()
+
+        return Response(
+            _comment_data(
+                request,
+                comment,
+                request.user,
+            ),
+            status=status.HTTP_200_OK,
+        )
+
+    # DELETE COMMENT OR REPLY
+    if (
+        comment.author_id != request.user.id
+        and not request.user.is_staff
+    ):
+        return Response(
+            {"detail": "You can only delete your own replies."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    comment.delete()
+
+    return Response(
+        status=status.HTTP_204_NO_CONTENT,
+    )
 
 
 @api_view(["POST"])
@@ -346,3 +635,67 @@ def mobile_user_profile(request, username):
         "is_following": is_following,
         "is_self": request.user.is_authenticated and user.id == request.user.id,
     })
+
+
+@api_view(["GET"])
+@authentication_classes([TokenAuthentication])
+@permission_classes([AllowAny])
+def mobile_user_follow_list(request, username, list_type):
+
+    profile_user = get_object_or_404(
+        get_user_model(),
+        username=username,
+    )
+
+    if list_type == "followers":
+        people = get_user_model().objects.filter(
+            following_links__followed=profile_user,
+        )
+
+    elif list_type == "following":
+        people = get_user_model().objects.filter(
+            follower_links__follower=profile_user,
+        )
+
+    else:
+        return Response(
+            {"detail": "Invalid follow list type."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    people = people.select_related(
+        "community_profile"
+    ).order_by("username")
+
+    following_ids = set()
+
+    if request.user.is_authenticated:
+        following_ids = set(
+            Follow.objects.filter(
+                follower=request.user,
+            ).values_list(
+                "followed_id",
+                flat=True,
+            )
+        )
+
+    return Response({
+        "username": profile_user.username,
+        "list_type": list_type,
+        "count": people.count(),
+        "users": [
+            {
+                "id": user.id,
+                "username": user.username,
+                "avatar_url": _profile_photo(request, user),
+                "is_following": user.id in following_ids,
+                "is_self": (
+                    request.user.is_authenticated
+                    and request.user.id == user.id
+                ),
+            }
+            for user in people
+        ],
+    })
+
+
