@@ -34,6 +34,9 @@ class ClosetAPITest(TestCase):
         self.item = Item.objects.create(user=self.user, name="Old", category="top", color="white")
         self.other_item = Item.objects.create(user=self.other, name="Private", category="top", color="black")
 
+    def status_url(self, item):
+        return reverse("closet_api:item_status", args=[item.pk])
+
     def test_authentication_required(self):
         client = APIClient()
         self.assertEqual(client.get(self.list_url).status_code, 401)
@@ -87,3 +90,40 @@ class ClosetAPITest(TestCase):
         self.assertEqual(self.client.delete(detail).status_code, 404)
         self.other_item.refresh_from_db()
         self.assertEqual(self.other_item.name, "Private")
+
+    def test_status_change_requires_authentication(self):
+        response = APIClient().post(self.status_url(self.item), {"status": "washing"}, format="json")
+        self.assertEqual(response.status_code, 401)
+
+    def test_manual_status_endpoint_changes_owned_shoes_and_accessories_both_directions(self):
+        for category in ("shoes", "accessories"):
+            item = Item.objects.create(user=self.user, name=category, category=category, color="black")
+            for target in ("washing", "ready"):
+                response = self.client.post(self.status_url(item), {"status": target}, format="json")
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertEqual(response.data["status"], target)
+                self.assertEqual(response.data["id"], item.pk)
+                item.refresh_from_db()
+                self.assertEqual(item.status, target)
+
+    def test_status_endpoint_cannot_change_another_users_item(self):
+        self.other_item.category = "shoes"
+        self.other_item.save(update_fields=["category"])
+        response = self.client.post(self.status_url(self.other_item), {"status": "washing"}, format="json")
+        self.assertEqual(response.status_code, 404)
+        self.other_item.refresh_from_db()
+        self.assertEqual(self.other_item.status, "ready")
+
+    def test_status_endpoint_rejects_planner_categories_and_invalid_status(self):
+        for category in ("top", "bottom", "outerwear", "dresses"):
+            item = Item.objects.create(user=self.user, name=category, category=category, color="white")
+            response = self.client.post(self.status_url(item), {"status": "washing"}, format="json")
+            self.assertEqual(response.status_code, 400)
+            item.refresh_from_db()
+            self.assertEqual(item.status, "ready")
+
+        shoes = Item.objects.create(user=self.user, name="Shoes", category="shoes", color="black")
+        response = self.client.post(self.status_url(shoes), {"status": "clean"}, format="json")
+        self.assertEqual(response.status_code, 400)
+        shoes.refresh_from_db()
+        self.assertEqual(shoes.status, "ready")

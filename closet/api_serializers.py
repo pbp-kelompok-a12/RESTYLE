@@ -73,3 +73,7 @@ class ClosetItemSerializer(serializers.ModelSerializer):
         if self.instance is None and not attrs.get("photo"):
             raise serializers.ValidationError({"photo": "Please upload a photo of your item."})
         return attrs
+
+
+class ClosetItemStatusSerializer(serializers.Serializer):
+    status = serializers.ChoiceField(choices=Item.STATUS_CHOICES)
